@@ -1,0 +1,203 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Nostalgia 300</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}canvas{display:block;width:100vw;height:100vh}</style>
+</head><body><canvas id="c"></canvas>
+<script src="list.js"></script>
+<script>
+// Masks come from a texture (R sky, G water, B plants).
+// Coordinates are 1672-wide virtual pixels.
+const FS = `
+precision highp float;
+uniform sampler2D tex, mask;
+uniform vec2 res;
+uniform float t, fade, stars, rain, snow, flies, petals, leaves, lights, dust, dbg;
+uniform vec3 sun; // x, y, radius of sun or moon; radius 0 = none
+const vec2 IMG = vec2(1672.0, 940.5);
+float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);
+  return mix(mix(hash(i), hash(i+vec2(1,0)), f.x), mix(hash(i+vec2(0,1)), hash(i+vec2(1,1)), f.x), f.y); }
+float fbm(vec2 p){ float v = 0.0, a = 0.5; for(int i = 0; i < 4; i++){ v += a*noise(p); p *= 2.03; a *= 0.5; } return v; }
+float glow(vec2 d, float r){ return exp(-dot(d,d)/(2.0*r*r)); }
+vec3 img(vec2 p){ return texture2D(tex, clamp(p, vec2(0.5), IMG-0.5)/IMG).rgb; }
+vec3 msk(vec2 p){ return texture2D(mask, clamp(p, vec2(0.5), IMG-0.5)/IMG).rgb; }
+float lum(vec3 c){ return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+// one layer of falling flecks: at most one per grid cell, kept away from the cell edge
+vec3 flecks(vec2 p, float cell, vec2 vel, float r, float flat_, float seed){
+  vec2 q = p - vel*t; q.x += 0.12*cell*sin(t*0.7 + seed*3.0);
+  vec2 id = floor(q/cell), d = q - (id + 0.3 + 0.4*vec2(hash(id + seed), hash(id + seed + 5.3)))*cell;
+  float a = t*(0.6 + hash(id + 2.2)) + 6.283*hash(id + 9.1), cs = cos(a), sn = sin(a);
+  d = mix(d, vec2(cs*d.x - sn*d.y, (sn*d.x + cs*d.y)*(1.6 + 0.8*sin(a*1.7))), flat_);
+  return vec3(smoothstep(r, r*0.35, length(d))*step(0.45, hash(id + seed + 1.7)), hash(id + 4.4), 0.0);
+}
+
+void main(){
+  vec2 frag = vec2(gl_FragCoord.x, res.y - gl_FragCoord.y);
+  float s = max(res.x/IMG.x, res.y/IMG.y);
+  vec2 p = (frag - 0.5*res)/s + 0.5*IMG;
+  vec3 m = msk(p);
+  float disc = sun.z > 0.0 ? smoothstep(sun.z*2.2, sun.z*1.3, length(p - sun.xy)) : 0.0;
+
+  // breeze: nearer (lower) plants move more
+  float gust = 0.35 + 0.65*smoothstep(0.3, 0.7, fbm(vec2(t*0.08 - p.x*0.0012, 3.0)));
+  vec2 sw = vec2(noise(p*0.012 + vec2(t*0.3, 0.0)) - 0.5 + 0.3*sin(t*0.6 + p.x*0.01) + 0.5*(noise(p*0.06 + t*1.1) - 0.5),
+                 0.4*(noise(p*0.05 + vec2(0.0, t*0.8)) - 0.5));
+  vec2 pw = p + gust*sw*m.b*mix(2.0, 5.0, smoothstep(350.0, 940.0, p.y));
+  vec3 c = img(pw);
+
+  // clouds: two-phase drift, only where the source pixel is sky too. Starry skies stay put so stars do not double.
+  float spd = mix(2.4, 0.5, clamp(p.y/520.0, 0.0, 1.0));
+  float ph = t/8.0 + noise(p*0.006);
+  float f1 = fract(ph), f2 = fract(ph + 0.5), wA = 1.0 - abs(1.0 - 2.0*f1);
+  vec2 p1 = p - vec2(spd*8.0*(f1 - 0.5), 0.0), p2 = p - vec2(spd*8.0*(f2 - 0.5), 0.0);
+  vec3 cf = wA*img(p1) + (1.0 - wA)*img(p2);
+  float sky = smoothstep(0.6, 1.0, m.r);
+  c = mix(c, cf, sky*smoothstep(0.8, 1.0, min(msk(p1).r, msk(p2).r))*(1.0 - disc)*(1.0 - stars));
+  c *= 1.0 + sky*(1.0 - disc)*0.14*(fbm(p*0.004 + vec2(-t*0.02, 0.0)) - 0.47); // slow light change
+
+  // water: ripples, stronger near the viewer
+  float near = 0.5 + 1.3*clamp((p.y - 450.0)/490.0, 0.0, 1.0);
+  float wy = min(p.y - 450.0, 0.0)*2.0 + 377.0*log(near/0.5); // integral of 1/near, so ripples widen without folding back
+  vec2 dw = vec2((noise(vec2(p.x*0.01 + t*0.15, p.y*0.3)) - 0.5)*2.0,
+                 (noise(vec2(p.x*0.03, wy*0.35 - t*1.2)) - 0.5)*5.0)*near;
+  dw *= smoothstep(0.5, 1.0, msk(p + dw).g); // do not pull the shore into the water
+  vec3 cw = img(p + dw);
+  float glint = noise(vec2(p.x*0.09/near + wy*0.05, wy*0.7 + t*1.8))*noise(vec2(p.x*0.05/near - wy*0.04 - t*0.4, wy*0.5));
+  cw *= 1.0 + smoothstep(0.25, 0.65, lum(cw))*0.55*(glint - 0.25);
+  c = mix(c, cw, smoothstep(0.3, 0.9, m.g));
+
+  // small bright points: stars twinkle, lamps shimmer
+  if(stars + lights > 0.0){
+    vec3 o = img(pw); float bl = 0.0;
+    for(int i = 0; i < 8; i++){ float a = float(i)*0.785398; bl += lum(img(pw + 3.5*vec2(cos(a), sin(a)))); }
+    float hp = lum(o) - bl/8.0;
+    vec2 sc = floor(p/6.0);
+    c *= 1.0 + stars*sky*(1.0 - disc)*smoothstep(0.03, 0.11, hp)*(0.15 + 0.75*sin(t*(0.8 + 2.6*hash(sc)) + 6.283*hash(sc + 7.1)));
+    float warm = smoothstep(0.12, 0.35, o.r - o.b)*smoothstep(0.45, 0.75, lum(o))*(1.0 - m.r)*(1.0 - m.g);
+    c *= 1.0 + lights*warm*(0.35*(fbm(vec2(t*2.0, p.x*0.012)) - 0.47) + 0.03*sin(t*11.0));
+  }
+
+  // sun or moon: breathing glow
+  if(sun.z > 0.0) c += img(sun.xy)*(0.07 + 0.05*sin(t*0.5))*glow(p - sun.xy, sun.z*2.5);
+
+  // shooting star now and then
+  if(stars > 0.0){
+    float P = 17.0, k = floor(t/P), lt = t - k*P;
+    if(lt < 0.9 && hash(vec2(k, 9.0)) > 0.4){
+      vec2 st = vec2(200.0 + 1270.0*hash(vec2(k, 1.0)), 25.0 + 110.0*hash(vec2(k, 2.0)));
+      vec2 dir = normalize(vec2(hash(vec2(k, 4.0)) > 0.5 ? 1.0 : -1.0, 0.3)), hd = st + dir*300.0*lt, ab = -dir*95.0;
+      float h = clamp(dot(p - hd, ab)/dot(ab, ab), 0.0, 1.0);
+      c += vec3(0.85, 0.9, 1.0)*sky*(smoothstep(1.4, 0.0, length(p - hd - ab*h))*(1.0 - h)*(1.0 - h) + 0.6*glow(p - hd, 1.6))*sin(3.14159*lt/0.9);
+    }
+  }
+
+  if(rain > 0.0) for(int i = 0; i < 3; i++){
+    float fi = float(i), k = 1.0 + 0.6*fi;
+    vec2 q = vec2(p.x + p.y*0.07, p.y)/k; float col = floor(q.x/9.0), h = hash(vec2(col, fi));
+    float y = q.y/260.0 - t*(2.2 + 0.8*h) + h*17.0, r = hash(vec2(col, floor(y)));
+    c += vec3(0.75, 0.82, 0.9)*0.16*step(0.55, r)*smoothstep(1.0, 0.2, abs(fract(q.x/9.0)*9.0 - 4.5))*smoothstep(0.0, 0.18, fract(y))*smoothstep(0.24, 0.18, fract(y));
+  }
+  if(snow > 0.0) for(int i = 0; i < 5; i++){
+    float fi = float(i); c = mix(c, vec3(0.95, 0.97, 1.0), 0.8*flecks(p, 45.0 + 28.0*fi, vec2(6.0 + 3.0*fi, 26.0 + 13.0*fi), 1.5 + 0.75*fi, 0.0, fi*11.0).x);
+  }
+  if(dust > 0.0) for(int i = 0; i < 3; i++){ // slow motes, brightest in lit parts of the picture
+    float fi = float(i); vec3 f = flecks(p, 85.0 + 45.0*fi, vec2(7.0 + 3.0*fi, -4.0 - 2.0*fi), 2.0 + 1.0*fi, 0.0, fi*13.0 + 4.0);
+    c += vec3(1.0, 0.85, 0.6)*f.x*(0.12 + 0.4*smoothstep(0.1, 0.7, lum(c)))*(0.6 + 0.4*sin(t*0.8 + 6.283*f.y));
+  }
+  if(petals + leaves > 0.0) for(int i = 0; i < 3; i++){
+    float fi = float(i); vec3 f = flecks(p, 190.0 + 70.0*fi, vec2(24.0 + 9.0*fi, 26.0 + 9.0*fi), 4.5 + 1.6*fi, 1.0, fi*7.0 + 2.0);
+    vec3 col = petals > 0.0 ? mix(vec3(1.0, 0.74, 0.83), vec3(1.0, 0.9, 0.94), f.y) : mix(vec3(0.8, 0.27, 0.1), vec3(0.95, 0.65, 0.2), f.y);
+    c = mix(c, col*(0.35 + 0.65*smoothstep(0.0, 0.5, lum(c) + 0.25)), 0.9*f.x);
+  }
+  if(flies > 0.0) for(int i = 0; i < 22; i++){
+    float fi = float(i), h = hash(vec2(fi, 3.0));
+    vec2 q = vec2(1672.0*hash(vec2(fi, 1.0)), 470.0 + 430.0*hash(vec2(fi, 2.0))) + vec2(70.0*sin(t*(0.09 + 0.1*h) + fi), 32.0*sin(t*(0.17 + 0.13*h) + fi*2.0));
+    float b = smoothstep(-0.1, 0.9, sin(t*(0.5 + 0.7*h) + fi*1.7)); vec2 d = p - q;
+    c += vec3(1.0, 0.9, 0.4)*b*(glow(d, 1.7) + 0.28*glow(d, 9.0));
+  }
+  if(dbg > 0.5) c = mix(c, m, 0.5);
+  gl_FragColor = vec4(c, fade);
+}`;
+
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl', {antialias: false, alpha: false});
+function sh(type, src){ const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(s); return s; }
+const pr = gl.createProgram();
+gl.attachShader(pr, sh(gl.VERTEX_SHADER, 'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}'));
+gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(pr); gl.useProgram(pr);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+const U = {}, u = n => U[n] ??= gl.getUniformLocation(pr, n);
+gl.uniform1i(u('tex'), 0); gl.uniform1i(u('mask'), 1);
+cv.addEventListener('webglcontextlost', () => setTimeout(() => location.reload(), 3000));
+
+// URL hash, previews only: #i=3 fixed scene, #t=5 frozen time, #every=4 seconds per scene, #debug masks
+const opt = n => { const m = location.hash.match(new RegExp(n + '=([\\d.]+)')); return m && +m[1]; };
+gl.uniform1f(u('dbg'), location.hash.includes('debug') ? 1 : 0);
+
+function resize(){ cv.width = innerWidth*devicePixelRatio; cv.height = innerHeight*devicePixelRatio;
+  gl.viewport(0, 0, cv.width, cv.height); gl.uniform2f(u('res'), cv.width, cv.height); }
+addEventListener('resize', resize); resize();
+
+function texture(im){
+  const x = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, x);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, im);
+  for(const f of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, f, gl.LINEAR);
+  for(const w of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, w, gl.CLAMP_TO_EDGE);
+  return x;
+}
+const decode = async src => { const im = new Image(); im.src = src; await im.decode(); return im; };
+
+// Pictures are base64 inside .js files: WebGL refuses image files loaded from file://.
+function load(i){ return new Promise((ok, no) => {
+  const e = document.createElement('script'); e.src = 'scenes/' + SCENES[i].n + '.js';
+  e.onerror = () => { e.remove(); no('missing ' + e.src); };
+  e.onload = async () => { e.remove(); const d = window.DATA; window.DATA = null;
+    try { const [a, b] = await Promise.all([decode(d[0]), decode(d[1])]); ok({i, tex: texture(a), mask: texture(b), t0: performance.now()}); } catch(x){ no(x); } };
+  document.head.append(e);
+}); }
+
+// Scene follows the local clock, so it changes on the hour, also after sleep or restart.
+function due(){
+  if(opt('i') !== null) return opt('i') % SCENES.length;
+  const every = (opt('every') || 3600)*1000, now = Date.now() - new Date().getTimezoneOffset()*60000;
+  return Math.floor(now/every) % SCENES.length;
+}
+let cur = null, old = null, busy = false, retry = 0;
+async function change(i){
+  busy = true;
+  try { const n = await load(i); if(old) free(old); old = cur; cur = n; }
+  catch(x){ console.error(x); retry = performance.now() + 60000; }
+  busy = false;
+}
+function free(s){ gl.deleteTexture(s.tex); gl.deleteTexture(s.mask); }
+function draw(s, now, fade){
+  const f = SCENES[s.i].fx, on = n => gl.uniform1f(u(n), f.includes(n) ? 1 : 0);
+  ['stars', 'rain', 'snow', 'petals', 'leaves', 'dust'].forEach(on);
+  gl.uniform1f(u('flies'), f.includes('fireflies') ? 1 : 0);
+  gl.uniform1f(u('lights'), f.some(x => ['stars', 'snow', 'fireflies', 'lights'].includes(x)) ? 1 : 0);
+  gl.uniform3fv(u('sun'), SCENES[s.i].sun || [0, 0, 0]);
+  gl.uniform1f(u('t'), opt('t') ?? (now - s.t0)/1000 + 20); gl.uniform1f(u('fade'), fade);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, s.tex);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, s.mask);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+let last = 0;
+// 30 fps cap: motion is slow, saves GPU/power
+requestAnimationFrame(function frame(now){
+  requestAnimationFrame(frame);
+  if(now - last < 32) return; last = now;
+  const i = due();
+  if(!busy && now > retry && (!cur || cur.i !== i)) change(i);
+  if(!cur) return;
+  const k = Math.min(1, Math.max(0, (now - cur.t0)/3000));
+  if(old && k < 1) draw(old, now, 1);
+  draw(cur, now, old ? k : 1);
+  if(old && k === 1){ free(old); old = null; }
+});
+</script>
+</body></html>
